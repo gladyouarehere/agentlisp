@@ -70,15 +70,17 @@ echo "not ours" > "$HOME/.cursor/skills/not-ours"
 rm "$HOME/.pi/agent/skills/agentlisp"   # free the slot; ln -s never dereferences it
 mkdir -p "$TMP/elsewhere"
 ln -sfn "$TMP/elsewhere" "$HOME/.pi/agent/skills/agentlisp"
-"$INSTALLER" --all --symlink >/dev/null 2>&1 || true
+out="$("$INSTALLER" --all --symlink 2>/dev/null)"
+grep -q "Done (8 target(s))." <<<"$out" || fail "expected Done (8 target(s)), got: $out"
 [[ "$(cat "$foreign/precious.txt")" == "keep me" ]] || fail "foreign directory was replaced"
 [[ -f "$HOME/.cursor/skills/not-ours" ]] || fail "foreign file removed"
 [[ "$(readlink "$HOME/.pi/agent/skills/agentlisp")" == "$TMP/elsewhere" ]] || fail "foreign symlink replaced"
-echo "   ok: foreign entries untouched"
+echo "   ok: foreign entries untouched (8/10 installed)"
 
 # 5. --copy installs real directory copies; foreign slots stay untouched.
 note "copy mode replaces our installs with real copies"
-"$INSTALLER" --all --copy >/dev/null 2>&1 || true
+out="$("$INSTALLER" --all --copy 2>/dev/null)"
+grep -q "Done (8 target(s))." <<<"$out" || fail "copy mode count wrong: $out"
 for dir in "${HARNESS_DIRS[@]}"; do
   dest="$dir/agentlisp"
   if [[ "$dir" == "$HOME/.claude/skills" ]]; then
@@ -112,11 +114,20 @@ done
 "$INSTALLER" --all --uninstall >/dev/null   # idempotent second run
 echo "   ok: clean and idempotent"
 
-# 7. Trailing notes appear when binary/ASDF links are missing.
+# 7. Trailing notes appear only when binary/ASDF links are missing.
+#    Isolate PATH so this test stays valid even after `make install-all`.
 note "post-install guidance notes"
-out="$("$INSTALLER" 2>/dev/null)"
+out="$(PATH=/usr/bin:/bin "$INSTALLER" 2>/dev/null)"
 grep -q "agentlisp' binary is not on PATH" <<<"$out" || fail "PATH note missing"
 grep -q "make install-lisp" <<<"$out" || fail "ASDF note missing"
-echo "   ok: guidance present"
+
+mkdir -p "$TMP/bin" "$HOME/.local/share/common-lisp/source"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/agentlisp"
+chmod +x "$TMP/bin/agentlisp"
+ln -sfnT "$SCRIPT_DIR" "$HOME/.local/share/common-lisp/source/agentlisp"
+out="$(PATH="$TMP/bin:/usr/bin:/bin" "$INSTALLER" 2>/dev/null)"
+if grep -q "binary is not on PATH" <<<"$out"; then fail "unexpected PATH note when binary is present"; fi
+if grep -q "make install-lisp" <<<"$out"; then fail "unexpected ASDF note when symlink is present"; fi
+echo "   ok: guidance shown/suppressed accurately"
 
 echo "test_install_skills: all checks passed"

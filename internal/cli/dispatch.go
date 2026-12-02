@@ -47,7 +47,7 @@ func init() {
 // code. A global --json is passed to the command as a normal subcommand flag.
 func Dispatch(args []string) int {
 	globalJSON := false
-	for len(args) > 0 && args[0] == "--json" {
+	for len(args) > 0 && (args[0] == "--json" || args[0] == "--json=true") {
 		globalJSON, args = true, args[1:]
 	}
 	if len(args) == 0 {
@@ -68,7 +68,7 @@ func Dispatch(args []string) int {
 	if i := slices.Index(flags, "--"); i >= 0 {
 		flags = flags[:i]
 	}
-	asJSON := slices.Contains(flags, "--json")
+	asJSON := slices.Contains(flags, "--json") || slices.Contains(flags, "--json=true")
 	c, ok := commands[name]
 	if !ok {
 		return dispatchUsageError(asJSON, fmt.Sprintf("unknown command %q", name))

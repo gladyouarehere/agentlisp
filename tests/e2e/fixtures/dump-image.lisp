@@ -1,8 +1,8 @@
 ;;;; save-lisp-and-die dump fixture.
-;;;; Starts a build-time server, gives the outside world a moment to talk to
-;;;; it, then dumps an executable. *save-hooks* must stop the server and
-;;;; unlink its registry files before the image is written. The dumped
-;;;; image starts a fresh "runtime" server.
+;;;; Starts a build-time server, waits for the test harness to confirm ping and
+;;;; send a line on stdin, then dumps an executable while the server is still
+;;;; running. *save-hooks* must stop the server and unlink its registry files
+;;;; before the image is written. The dumped image starts a fresh "runtime" server.
 
 (defparameter *dump-path*
   (or (sb-ext:posix-getenv "AL_DUMP_PATH") (error "AL_DUMP_PATH must be set")))
@@ -18,7 +18,7 @@
 
 (format t "~&BUILD-TIME-READY~%")
 (finish-output t)
-(sleep 1.5)
+(read-line *standard-input* nil nil)
 
 (sb-ext:save-lisp-and-die
  *dump-path* :executable t :toplevel

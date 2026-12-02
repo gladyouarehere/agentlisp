@@ -74,7 +74,26 @@
          (checked-op (lambda () (al::introspect-op "macroexpand" :code code)) :error-code "READ_ERROR"))
        (let ((r (checked-op (lambda () (al::introspect-op "describe" :symbol "*cycle*" :package package)) :cap 512)))
          (assert-equal :true (gethash "boundp" r)) (assert-true (search "#1=" (gethash "value_preview" r)))
-         (assert-true (<= 1 (length (gethash "describe_text" r)) 512)))))))
+         (assert-true (<= 1 (length (gethash "describe_text" r)) 512)))
+       ;; Orphan symbol (home package deleted) and broken PRINT-OBJECT must not crash describe/apropos.
+       (let* ((ephemeral (make-package (format nil "~A-EPHEMERAL" package)))
+              (orphan (intern "ORPHAN-SYMBOL" ephemeral)))
+         (import orphan pkg)
+         (delete-package ephemeral)
+         (let ((d (checked-inspect "describe" :symbol "orphan-symbol" :package package)))
+           (assert-equal "#:ORPHAN-SYMBOL" (gethash "symbol" d))
+           (assert-equal "" (gethash "package" d)))
+         (let* ((a (checked-inspect "apropos" :pattern "ORPHAN-SYMBOL" :package package))
+                (matches (gethash "matches" a)))
+           (assert-equal 1 (length matches))
+           (assert-equal "#:ORPHAN-SYMBOL" (gethash "symbol" (aref matches 0)))
+           (assert-equal "" (gethash "package" (aref matches 0)))))
+       (let ((bad-sym (intern "*BAD-PRINTER-VAL*" pkg)))
+         (setf (symbol-value bad-sym) (make-condition 'eval-bad-printer))
+         (let ((d (checked-inspect "describe" :symbol "*bad-printer-val*" :package package)))
+           (assert-equal :true (gethash "boundp" d))
+           (assert-true (stringp (gethash "value_preview" d)))
+           (assert-true (stringp (gethash "describe_text" d)))))))))
 
 (deftest introspect-bounded-runtime-listings
   (call-with-compiler-fixture

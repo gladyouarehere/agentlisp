@@ -329,7 +329,7 @@ func TestInvalidStdinBeforeResolution(t *testing.T) {
 }
 
 func TestUsageAndHelp(t *testing.T) {
-	for _, args := range [][]string{{"eval", "x", "1", "--unknown", "--json"}, {"ping", "--socket", "--json"}, {"ping", "--json"}, {"ping", "x", "--timeout", "nope", "--json"}, {"info", "--socket=", "--json"}, {"load-file", "missing-target", "/no/such/agentlisp-file", "--json"}, {"action", "x", "foo", "--args", "null", "--json"}, {"action", "x", "foo", "--args", "[]", "--json"}, {"action", "x", "foo", "--args", "{} {}", "--json"}, {"logs", "x", "--tail=5001", "--json"}, {"introspect", "x", "who-calls", "--json"}, {"introspect", "x", "typo", "--json"}, {"update-meta", "x", "--tags", `[null]`, "--json"}, {"update-meta", "x", "--tag", "x", "--tags", "[]", "--json"}, {"eval", "x", "1", "--timeout=11m", "--json"}, {"eval", "x", "1", "--print-level=-1", "--json"}, {"invalid", "--json"}} {
+	for _, args := range [][]string{{"eval", "x", "1", "--unknown", "--json"}, {"ping", "--socket", "--json"}, {"ping", "--json"}, {"ping", "x", "--timeout", "nope", "--json"}, {"info", "--socket=", "--json"}, {"load-file", "missing-target", "/no/such/agentlisp-file", "--json"}, {"action", "x", "foo", "--args", "null", "--json"}, {"action", "x", "foo", "--args", "[]", "--json"}, {"action", "x", "foo", "--args", "{} {}", "--json"}, {"action", "x", "foo", "--timeout=11m", "--json"}, {"logs", "x", "--tail=5001", "--json"}, {"introspect", "x", "who-calls", "--json"}, {"introspect", "x", "typo", "--json"}, {"update-meta", "x", "--tags", `[null]`, "--json"}, {"update-meta", "x", "--tag", "x", "--tags", "[]", "--json"}, {"eval", "x", "1", "--timeout=11m", "--json"}, {"eval", "x", "1", "--print-level=-1", "--json"}, {"reload", "x", "--timeout=11m", "--json"}, {"test", "x", "--timeout=11m", "--json"}, {"invalid", "--json"}} {
 		var bad struct {
 			OK    bool
 			Error struct{ Code, Message string }
@@ -346,7 +346,7 @@ func TestUsageAndHelp(t *testing.T) {
 		}
 	}
 	var cmd Command
-	runCLI(t, "", "introspect", "--help", "--json").json(t, 0, &cmd)
+	runCLI(t, "", "introspect", "--help", "--json=true").json(t, 0, &cmd)
 	if cmd.Name != "introspect" || !strings.Contains(cmd.Usage, "--socket") {
 		t.Fatal(cmd)
 	}
@@ -668,12 +668,14 @@ func TestHumanOutput(t *testing.T) {
 		case "logs":
 			return success(proto.LogsResult{Entries: []proto.LogEntry{{Seq: 4, TS: "today", Level: "info", Stream: "stdout", Message: "hello"}}, Dropped: 2})
 		case "introspect":
-			return success(map[string]any{"entries": []any{map[string]string{"caller": "CL:LIST"}}})
+			return success(map[string]any{"entries": []any{map[string]string{"caller": "CL:LIST"}}, "value_preview": nil})
+		case "reload_system":
+			return success(proto.ReloadResult{System: ""})
 		default:
 			return success(proto.EvalResult{Stdout: "hello", Stderr: "err", Values: []string{"11", "22"}, Warnings: []proto.Diagnostic{{Severity: "style-warning", Message: "style!"}}, Truncated: true})
 		}
 	})
-	for _, tc := range []struct{ args, std, diag []string }{{[]string{"ping"}, []string{"pong work-123 (pid 123, uptime 1m5s)"}, nil}, {[]string{"info"}, []string{"SBCL 2", "sys-a", "Main-thread dispatch: true", "refresh: refreshes everything"}, nil}, {[]string{"eval", "(+ 1 1)"}, []string{"[stdout]", "hello", "11\n22\n"}, []string{"[stderr]", "style-warning: style!", "[truncated]"}}, {[]string{"logs"}, []string{"[4] today INFO stdout: hello"}, []string{"2 log entries dropped"}}, {[]string{"introspect", "who_calls", "CL:LIST"}, []string{"caller: CL:LIST"}, nil}} {
+	for _, tc := range []struct{ args, std, diag []string }{{[]string{"ping"}, []string{"pong work-123 (pid 123, uptime 1m5s)"}, nil}, {[]string{"info"}, []string{"SBCL 2", "sys-a", "Main-thread dispatch: true", "refresh: refreshes everything"}, nil}, {[]string{"eval", "(+ 1 1)"}, []string{"[stdout]", "hello", "11\n22\n"}, []string{"[stderr]", "style-warning: style!", "[truncated]"}}, {[]string{"logs"}, []string{"[4] today INFO stdout: hello"}, []string{"2 log entries dropped"}}, {[]string{"introspect", "who_calls", "CL:LIST"}, []string{"caller: CL:LIST", "value_preview: null"}, nil}, {[]string{"reload"}, []string{"Reloaded.\n"}, nil}} {
 		h := runCLI(t, "", append(slices.Clone(tc.args), "--socket", socket)...)
 		if h.rc != 0 {
 			t.Fatal(h)

@@ -67,10 +67,13 @@ has_cmd() { command -v "$1" >/dev/null 2>&1; }
 ours() {
   local dest="$1"
   if [[ -L "$dest" ]]; then
-    [[ "$(readlink -f "$dest" 2>/dev/null || true)" == "$(readlink -f "$SKILL_SRC" 2>/dev/null || true)" ]]
+    local dest_real src_real
+    dest_real="$(readlink -m "$dest" 2>/dev/null || true)"
+    src_real="$(readlink -m "$SKILL_SRC" 2>/dev/null || true)"
+    [[ -n "$src_real" && "$dest_real" == "$src_real" ]]
     return
   fi
-  [[ -f "$dest/SKILL.md" ]] && grep -q "^name: $SKILL_NAME\$" "$dest/SKILL.md"
+  [[ -d "$dest" && -f "$dest/SKILL.md" ]] && grep -q "^name: $SKILL_NAME\$" "$dest/SKILL.md"
 }
 
 install_target() {
@@ -82,7 +85,7 @@ install_target() {
     if [[ -L "$dest" || -e "$dest" ]]; then
       if ! ours "$dest"; then
         echo "skip     $label: $dest exists and is not a $SKILL_NAME install" >&2
-        return
+        return 1
       fi
       if [[ "$DRY_RUN" == true ]]; then
         echo "[dry-run] remove  $label -> $dest"
@@ -90,17 +93,18 @@ install_target() {
         rm -rf "$dest"
         echo "removed  $label -> $dest"
       fi
+      return 0
     fi
-    return
+    return 1
   fi
 
   if [[ -L "$dest" || -e "$dest" ]] && ! ours "$dest"; then
     echo "skip     $label: $dest exists and is not a $SKILL_NAME install" >&2
-    return
+    return 1
   fi
   if [[ "$DRY_RUN" == true ]]; then
     echo "[dry-run] install $label ($MODE) -> $dest"
-    return
+    return 0
   fi
 
   mkdir -p "$skills_dir"
@@ -111,6 +115,7 @@ install_target() {
     cp -R "$SKILL_SRC" "$dest"
   fi
   echo "installed $label ($MODE) -> $dest"
+  return 0
 }
 
 check_and_run() {
@@ -119,7 +124,7 @@ check_and_run() {
   local detected="$3"
   if [[ "$UNINSTALL" == true || "$INSTALL_ALL" == true || "$detected" == true ]]; then
     install_target "$label" "$skills_dir"
-    return 0
+    return $?
   fi
   return 1
 }

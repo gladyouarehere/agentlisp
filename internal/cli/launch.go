@@ -34,6 +34,7 @@ func runLaunch(args []string) int {
 	flags.SetOutput(io.Discard) // report parse errors only through the selected format
 	flags.StringVar(&o.Name, "name", "", "instance name (required)")
 	flags.StringVar(&o.Description, "desc", "", "instance description")
+	flags.StringVar(&o.Description, "description", "", "alias for --desc")
 	flags.StringVar(&o.Project, "project", "", "project root and child working directory")
 	flags.Func("system", "ASDF system to load (repeatable)", func(s string) error { o.Systems = append(o.Systems, s); return nil })
 	flags.Func("tag", "instance tag (repeatable)", func(s string) error { o.Tags = append(o.Tags, s); return nil })

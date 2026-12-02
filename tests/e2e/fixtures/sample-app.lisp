@@ -1,7 +1,8 @@
 ;;;; agentlisp end-to-end sample application.
 (defpackage #:sample-app
   (:use #:common-lisp)
-  (:export #:answer #:target #:caller #:*shared* #:bump #:register-actions #:self-test))
+  (:export #:answer #:target #:caller #:*shared* #:bump #:register-actions #:self-test
+           #:stage-one #:stage-two))
 
 (in-package #:sample-app)
 
@@ -29,3 +30,6 @@
 (defun self-test ()
   "Stable assertions for ASDF test-op; independent of ANSWER mutations."
   (and (= (target 2) 4) (numberp *shared*)))
+
+(defmacro stage-two (x) `(+ ,x 2))
+(defmacro stage-one (x) `(stage-two ,x))

@@ -116,6 +116,8 @@ func printField(indent, label string, v any) {
 		for _, item := range v {
 			printField(indent+"  ", "-", item)
 		}
+	case nil:
+		fmt.Printf("%s%s null\n", indent, label)
 	default:
 		fmt.Printf("%s%s %v\n", indent, label, v)
 	}
@@ -124,6 +126,9 @@ func printField(indent, label string, v any) {
 func actionCommand(c *invocation) runner {
 	argJSON := c.String("args", "{}", "JSON object of arguments")
 	return func(ctx context.Context, args []string) int {
+		if c.timeout > maxRPCTimeout {
+			return c.usage("--timeout must be at most 10m")
+		}
 		if args[0] == "" {
 			return c.usage("action requires a nonempty name")
 		}

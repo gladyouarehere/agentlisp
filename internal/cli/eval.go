@@ -18,6 +18,8 @@ func init() {
 	addCommand("test", "[SYSTEM]", "Run ASDF tests or the image's test hook", true, 0, 1, 120*time.Second, testCommand)
 }
 
+const maxRPCTimeout = 600 * time.Second
+
 func packageFlag(c *invocation) *string {
 	pkg := c.String("package", "", "Lisp package (default CL-USER)")
 	c.StringVar(pkg, "p", "", "alias for --package")
@@ -30,7 +32,7 @@ func evalCommand(c *invocation) runner {
 	level := c.Int("print-level", 12, "maximum nesting when printing")
 	maxBytes := c.Int("max-bytes", 262144, "per-field output limit in bytes")
 	return func(ctx context.Context, args []string) int {
-		if *length < 0 || *level < 0 || *maxBytes < 0 || c.timeout > 600*time.Second {
+		if *length < 0 || *level < 0 || *maxBytes < 0 || c.timeout > maxRPCTimeout {
 			return c.usage("eval requires nonnegative print/output limits and --timeout at most 10m")
 		}
 		code, err := readCode(args)
@@ -59,6 +61,9 @@ func fileCommand(load bool) setup {
 		}
 		notes := c.Bool("notes", false, "include compiler notes")
 		return func(ctx context.Context, args []string) int {
+			if c.timeout > maxRPCTimeout {
+				return c.usage("--timeout must be at most 10m")
+			}
 			// Validate before target resolution: a missing local file is exit 2,
 			// regardless of whether a Lisp image happens to be running.
 			path, err := filepath.Abs(args[0])
@@ -100,19 +105,29 @@ func optionalArg(args []string) string {
 func reloadCommand(c *invocation) runner {
 	force := c.Bool("force", false, "force an ASDF system load")
 	return func(ctx context.Context, args []string) int {
+		if c.timeout > maxRPCTimeout {
+			return c.usage("--timeout must be at most 10m")
+		}
 		p := proto.ReloadParams{System: optionalArg(args), Force: *force, TimeoutMS: c.timeoutMS()}
 		return c.rpc(ctx, "reload_system", p, render(func(r struct {
 			capture
 			System string `json:"system"`
 		}) {
 			printCapture(r.capture)
-			fmt.Println("Reloaded", r.System)
+			if r.System != "" {
+				fmt.Println("Reloaded", r.System)
+			} else {
+				fmt.Println("Reloaded.")
+			}
 		}))
 	}
 }
 
 func testCommand(c *invocation) runner {
 	return func(ctx context.Context, args []string) int {
+		if c.timeout > maxRPCTimeout {
+			return c.usage("--timeout must be at most 10m")
+		}
 		p := proto.TestParams{System: optionalArg(args), TimeoutMS: c.timeoutMS()}
 		return c.rpc(ctx, "test", p, render(func(r struct {
 			capture

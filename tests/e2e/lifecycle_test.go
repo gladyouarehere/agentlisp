@@ -1,14 +1,12 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -17,11 +15,10 @@ import (
 // TestGuiDispatchScenario verifies the Waterflow-style main-thread pattern:
 // dispatched evals run on the mock UI thread, off-thread RPCs stay fast
 // while it is blocked, and a timed-out dispatched thunk is cancelled as
-// stale work that the UI thread later refuses to execute.
+// stale work that the UI thread later skips once resumed.
 func TestGuiDispatchScenario(t *testing.T) {
 	h := newHarness(t)
-	cmd := h.startTrackedSBCL(fixturePath("gui-dispatch.lisp"), nil, "GUI-READY", 20*time.Second)
-	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	child := h.startTrackedSBCL(fixturePath("gui-dispatch.lisp"), nil, "GUI-READY", 20*time.Second)
 
 	wantEval(h, "gui", "(sb-thread:thread-name sb-thread:*current-thread*)", "\"mock-ui-thread\"")
 
@@ -29,12 +26,13 @@ func TestGuiDispatchScenario(t *testing.T) {
 		t.Fatalf("pause-ui: %v", r)
 	}
 
-	// The UI thread now sleeps four seconds BEFORE running this thunk; the
-	// caller's deadline expires first and the thunk becomes stale work.
-	doomed := h.jsonCall(4, "eval", "gui", "(incf gui-fixture::*stale-runs*)", "--timeout", "400ms", "--json")
+	// The UI thread pauses on a deterministic gate BEFORE running this thunk;
+	// the caller's deadline expires first and the thunk becomes stale work.
+	doomed := h.jsonCall(4, "eval", "gui", "(incf gui-fixture::*stale-runs*)", "--timeout", "350ms", "--json")
 	if e := rpcError(doomed); e["code"] != "TIMEOUT" {
 		t.Fatalf("want TIMEOUT, got %v", e)
 	}
+	child.waitFor(t, "UI-PAUSED", 5*time.Second)
 
 	// Off-thread operations keep answering while the UI thread is blocked.
 	start := time.Now()
@@ -51,22 +49,25 @@ func TestGuiDispatchScenario(t *testing.T) {
 		t.Fatalf("off-thread RPCs took %s while UI paused", d)
 	}
 
-	// Give the UI thread time to wake, drain and SKIP the cancelled thunk.
-	time.Sleep(4 * time.Second)
+	// Unblock the UI thread and confirm it drained and SKIPPED the cancelled thunk.
+	if err := child.sendLine("RESUME"); err != nil {
+		t.Fatalf("send RESUME: %v", err)
+	}
+	child.waitFor(t, "UI-DRAINED", 5*time.Second)
 	wantEval(h, "gui", "gui-fixture::*stale-runs*", "0")
 	wantEval(h, "gui", "(+ 1 1)", "2")
 
-	h.stopByName("gui", cmd)
+	h.stopByName("gui", child)
 }
 
 // stopByName stops a server started by a raw fixture child (not via launch).
-func (h *harness) stopByName(name string, cmd *exec.Cmd) {
+func (h *harness) stopByName(name string, child *trackedChild) {
 	h.t.Helper()
 	res := h.run("", "stop", name, "--exit", "--json")
 	if res.code != 0 {
 		h.t.Fatalf("stop %s failed: %s %s", name, res.stdout, res.stderr)
 	}
-	h.awaitExit(cmd, 5*time.Second)
+	child.awaitExit(h.t, 5*time.Second)
 	socks, _ := filepath.Glob(filepath.Join(h.dir, "*.sock"))
 	if len(socks) != 0 {
 		h.t.Fatalf("socket files remain: %v", socks)
@@ -79,8 +80,8 @@ func (h *harness) stopByName(name string, cmd *exec.Cmd) {
 // and a frozen (SIGSTOP) live instance is never touched.
 func TestCrashRecoveryAndPrune(t *testing.T) {
 	h := newHarness(t)
-	crashy := h.launch("--name", "crashy", "--no-userinit")
-	healthy := h.launch("--name", "healthy", "--no-userinit")
+	crashy := h.launch("--name", "crashy")
+	healthy := h.launch("--name", "healthy")
 	crashID, _ := crashy["id"].(string)
 	healthyID, _ := healthy["id"].(string)
 	crashPID := int(crashy["pid"].(float64))
@@ -122,6 +123,7 @@ func TestCrashRecoveryAndPrune(t *testing.T) {
 	if err := syscall.Kill(healthyPID, syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = syscall.Kill(healthyPID, syscall.SIGCONT) }()
 	time.Sleep(100 * time.Millisecond) // let the stop take effect
 	pruned := h.jsonList(t, "prune", "--json")
 	if len(pruned) != 1 || pruned[0]["id"] != crashID {
@@ -171,8 +173,8 @@ func (h *harness) jsonList(t *testing.T, args ...string) []map[string]any {
 // 100 concurrent evals through the CLI against one instance.
 func TestDuplicateNamesAndConcurrency(t *testing.T) {
 	h := newHarness(t)
-	first := h.launch("--name", "dup", "--no-userinit")
-	second := h.launch("--name", "dup", "--no-userinit")
+	first := h.launch("--name", "dup")
+	second := h.launch("--name", "dup")
 	id1, _ := first["id"].(string)
 	id2, _ := second["id"].(string)
 	pid1 := int(first["pid"].(float64))
@@ -219,16 +221,20 @@ func TestDuplicateNamesAndConcurrency(t *testing.T) {
 func TestSaveLispAndDieDump(t *testing.T) {
 	h := newHarness(t)
 	dump := filepath.Join(h.home, "dumped-app")
-	cmd := h.startTrackedSBCL(fixturePath("dump-image.lisp"),
+	build := h.startTrackedSBCL(fixturePath("dump-image.lisp"),
 		[]string{"AL_DUMP_PATH=" + dump}, "BUILD-TIME-READY", 20*time.Second)
 
-	// The build-time server must answer while the script holds it open.
+	// Confirm the build-time server is live before releasing the dump gate.
 	if r := h.jsonCall(0, "ping", "buildtime", "--json"); r["ok"] != true {
 		t.Fatalf("buildtime ping: %v", r)
 	}
-	h.awaitExit(cmd, 60*time.Second)
+	if err := build.sendLine("DUMP"); err != nil {
+		t.Fatalf("send DUMP: %v", err)
+	}
+	_ = build.stdin.Close()
+	build.awaitExit(t, 60*time.Second)
 
-	buildID := fmt.Sprintf("buildtime-%d", cmd.Process.Pid)
+	buildID := fmt.Sprintf("buildtime-%d", build.cmd.Process.Pid)
 	for _, ext := range []string{".sock", ".json"} {
 		if _, err := os.Lstat(filepath.Join(h.dir, buildID+ext)); !os.IsNotExist(err) {
 			t.Fatalf("build-time registry file %s survived the dump", ext)
@@ -238,39 +244,9 @@ func TestSaveLispAndDieDump(t *testing.T) {
 		t.Fatalf("dumped executable missing or tiny: %v %v", st, err)
 	}
 
-	runtimeCmd := exec.Command(dump)
-	runtimeCmd.Env = h.env
-	stderr := &lockedBuffer{}
-	runtimeCmd.Stderr = stderr
-	stdout, err := runtimeCmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := runtimeCmd.Start(); err != nil {
-		t.Fatalf("dumped app failed to start: %v", err)
-	}
-	h.cmds = append(h.cmds, runtimeCmd)
-	found := make(chan error, 1)
-	go func() {
-		scan := bufio.NewScanner(stdout)
-		for scan.Scan() {
-			if strings.Contains(scan.Text(), "RUNTIME-READY") {
-				found <- nil
-			}
-		}
-		found <- fmt.Errorf("stdout ended before RUNTIME-READY")
-	}()
-	select {
-	case err := <-found:
-		if err != nil {
-			t.Fatalf("%v", err)
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatalf("dumped app did not become ready; stderr: %s", stderr.String())
-	}
-
+	runtimeChild := h.startTrackedCmd(exec.Command(dump), nil, "RUNTIME-READY", 20*time.Second)
 	if r := h.jsonCall(0, "ping", "runtime", "--json"); r["ok"] != true {
 		t.Fatalf("runtime ping: %v", r)
 	}
-	h.stopByName("runtime", runtimeCmd)
+	h.stopByName("runtime", runtimeChild)
 }

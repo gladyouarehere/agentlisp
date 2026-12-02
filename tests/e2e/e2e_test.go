@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -54,6 +55,7 @@ func buildCLI() error {
 	cliBin = filepath.Join(binDir, "agentlisp")
 	cmd := exec.Command("go", "build", "-trimpath", "-o", cliBin, "./cmd/agentlisp")
 	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		os.RemoveAll(binDir)
 		return fmt.Errorf("building CLI: %w: %s", err, out)
@@ -67,12 +69,12 @@ func clString(s string) string {
 }
 
 type harness struct {
-	t    *testing.T
-	dir  string // isolated AGENTLISP_DIR
-	home string // isolated HOME and XDG caches
-	env  []string
-	pids []int
-	cmds []*exec.Cmd
+	t        *testing.T
+	dir      string // isolated AGENTLISP_DIR
+	home     string // isolated HOME and XDG caches
+	env      []string
+	pids     []int
+	children []*trackedChild
 }
 
 func newHarness(t *testing.T) *harness {
@@ -105,11 +107,8 @@ func newHarness(t *testing.T) *harness {
 		h.env = append(h.env, key+"="+override[key])
 	}
 	t.Cleanup(func() {
-		for _, cmd := range h.cmds {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-				_ = cmd.Wait()
-			}
+		for _, child := range h.children {
+			child.cleanup()
 		}
 		for _, pid := range h.pids {
 			if pid > 1 && syscall.Kill(pid, 0) == nil {
@@ -261,57 +260,139 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// startTrackedSBCL runs a fixture as a raw child that has agentlisp
-// preloaded and waits for its READY-style stdout marker. The scanner keeps
-// draining the pipe after the marker so the child can never block on it.
-func (h *harness) startTrackedSBCL(fixture string, extraEnv []string, marker string, timeout time.Duration) *exec.Cmd {
+// trackedChild owns a child process's stdio pipes and single Wait() call so
+// markers can be awaited deterministically without goroutine leaks or races.
+type trackedChild struct {
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stderr  *lockedBuffer
+	done    chan struct{}
+	waitErr error
+
+	mu     sync.Mutex
+	lines  []string
+	eof    bool
+	notify chan struct{}
+}
+
+func (c *trackedChild) sendLine(line string) error {
+	_, err := io.WriteString(c.stdin, line+"\n")
+	return err
+}
+
+func (c *trackedChild) waitFor(t *testing.T, marker string, timeout time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		c.mu.Lock()
+		for _, line := range c.lines {
+			if strings.Contains(line, marker) {
+				c.mu.Unlock()
+				return
+			}
+		}
+		if c.eof {
+			c.mu.Unlock()
+			t.Fatalf("stdout ended before %q appeared; stderr: %s", marker, c.stderr.String())
+		}
+		ch := c.notify
+		c.mu.Unlock()
+		select {
+		case <-ch:
+		case <-timer.C:
+			t.Fatalf("timed out after %s waiting for %q; stderr: %s", timeout, marker, c.stderr.String())
+		}
+	}
+}
+
+func (c *trackedChild) awaitExit(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	select {
+	case <-c.done:
+	case <-time.After(timeout):
+		t.Fatalf("child did not exit within %s; stderr: %s", timeout, c.stderr.String())
+	}
+}
+
+func (c *trackedChild) cleanup() {
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+	}
+	select {
+	case <-c.done:
+		return
+	default:
+	}
+	if c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+	}
+	<-c.done
+}
+
+func (h *harness) startTrackedCmd(cmd *exec.Cmd, extraEnv []string, marker string, timeout time.Duration) *trackedChild {
 	h.t.Helper()
-	cmd := exec.Command("sbcl", "--noinform", "--no-userinit", "--non-interactive",
-		"--eval", "(require :asdf)",
-		"--eval", "(push "+clString(repoRoot+"/")+" asdf:*central-registry*)",
-		"--eval", "(asdf:load-system :agentlisp)",
-		"--load", fixture)
 	cmd.Env = append(append([]string{}, h.env...), extraEnv...)
 	stderr := &lockedBuffer{}
 	cmd.Stderr = stderr
-	pipe, err := cmd.StdoutPipe()
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	if err := cmd.Start(); err != nil {
 		h.t.Fatal(err)
 	}
-	h.cmds = append(h.cmds, cmd)
-	found := make(chan error, 1)
-	go func() {
-		scan := bufio.NewScanner(pipe)
-		for scan.Scan() {
-			if strings.Contains(scan.Text(), marker) {
-				found <- nil
-			}
-		}
-		found <- fmt.Errorf("stdout ended before %q appeared; stderr: %s", marker, stderr.String())
-	}()
-	select {
-	case err := <-found:
-		if err != nil {
-			h.t.Fatalf("%v", err)
-		}
-	case <-time.After(timeout):
-		h.t.Fatalf("timed out after %s waiting for %q; stderr: %s", timeout, marker, stderr.String())
+	child := &trackedChild{
+		cmd:    cmd,
+		stdin:  stdin,
+		stderr: stderr,
+		done:   make(chan struct{}),
+		notify: make(chan struct{}),
 	}
-	return cmd
+	h.children = append(h.children, child)
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		scan := bufio.NewScanner(stdout)
+		for scan.Scan() {
+			line := scan.Text()
+			child.mu.Lock()
+			child.lines = append(child.lines, line)
+			close(child.notify)
+			child.notify = make(chan struct{})
+			child.mu.Unlock()
+		}
+		child.mu.Lock()
+		child.eof = true
+		close(child.notify)
+		child.mu.Unlock()
+	}()
+	// Drain stdout completely before Wait(), per os/exec.Cmd.StdoutPipe contract.
+	go func() {
+		<-scanDone
+		child.waitErr = cmd.Wait()
+		close(child.done)
+	}()
+	if marker != "" {
+		child.waitFor(h.t, marker, timeout)
+	}
+	return child
 }
 
-func (h *harness) awaitExit(cmd *exec.Cmd, timeout time.Duration) {
+// startTrackedSBCL runs a fixture as a raw child that has agentlisp preloaded
+// and waits for its READY-style stdout marker.
+func (h *harness) startTrackedSBCL(fixture string, extraEnv []string, marker string, timeout time.Duration) *trackedChild {
 	h.t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case <-done:
-	case <-time.After(timeout):
-		h.t.Fatalf("child did not exit within %s", timeout)
-	}
+	cmd := exec.Command("sbcl", "--noinform", "--no-userinit", "--non-interactive",
+		"--eval", "(require :asdf)",
+		"--eval", "(push "+clString(repoRoot+"/")+" asdf:*central-registry*)",
+		"--eval", "(asdf:load-system :agentlisp)",
+		"--load", fixture)
+	return h.startTrackedCmd(cmd, extraEnv, marker, timeout)
 }
 
 func fixturePath(name string) string {
@@ -364,7 +445,7 @@ func lineOf(content, needle string) int {
 
 func TestLaunchDiscoveryEvalStopLifecycle(t *testing.T) {
 	h := newHarness(t)
-	inst := h.launch("--name", "demo", "--desc", "Demo service", "--tag", "dev",
+	inst := h.launch("--name", "demo", "--description", "Demo service", "--tag", "dev",
 		"--hints", "Use sample-app", "--project", fixturePath(""), "--system", "sample-app")
 	id, _ := inst["id"].(string)
 	pid := int(inst["pid"].(float64))
@@ -440,7 +521,7 @@ func TestLaunchDiscoveryEvalStopLifecycle(t *testing.T) {
 
 func TestDebuggerProofErrors(t *testing.T) {
 	h := newHarness(t)
-	inst := h.launch("--name", "demo", "--no-userinit")
+	inst := h.launch("--name", "demo")
 	target, _ := inst["id"].(string)
 
 	cases := []struct{ code, want string }{
@@ -473,7 +554,7 @@ func TestDebuggerProofErrors(t *testing.T) {
 
 func TestTimeoutSurvival(t *testing.T) {
 	h := newHarness(t)
-	inst := h.launch("--name", "demo", "--no-userinit")
+	inst := h.launch("--name", "demo")
 	target, _ := inst["id"].(string)
 
 	for _, code := range []string{"(loop)", "(sleep 30)"} {
@@ -492,7 +573,7 @@ func TestTimeoutSurvival(t *testing.T) {
 
 func TestCircularAndTruncatedOutput(t *testing.T) {
 	h := newHarness(t)
-	inst := h.launch("--name", "demo", "--no-userinit")
+	inst := h.launch("--name", "demo")
 	target, _ := inst["id"].(string)
 
 	r := h.jsonCall(0, "eval", target, "(let ((x (list 1))) (setf (cdr x) x) x)", "--json")
@@ -516,7 +597,7 @@ func TestCircularAndTruncatedOutput(t *testing.T) {
 
 func TestFileOperationsAndNoFASLLitter(t *testing.T) {
 	h := newHarness(t)
-	inst := h.launch("--name", "demo", "--no-userinit", "--project", fixturePath(""), "--system", "sample-app")
+	inst := h.launch("--name", "demo", "--project", fixturePath(""), "--system", "sample-app")
 	target, _ := inst["id"].(string)
 
 	proj, err := os.MkdirTemp("/tmp", "al-proj-")
@@ -592,7 +673,7 @@ func (h *harness) assertNoFASL(dir string) {
 
 func TestLiveIntrospectionSuite(t *testing.T) {
 	h := newHarness(t)
-	inst := h.launch("--name", "demo", "--no-userinit", "--project", fixturePath(""), "--system", "sample-app")
+	inst := h.launch("--name", "demo", "--project", fixturePath(""), "--system", "sample-app")
 	target, _ := inst["id"].(string)
 	source, err := os.ReadFile(fixturePath("sample-app.lisp"))
 	if err != nil {
@@ -660,13 +741,13 @@ func TestLiveIntrospectionSuite(t *testing.T) {
 		t.Fatalf("apropos: %v", ap)
 	}
 
-	m1 := h.jsonCall(0, "introspect", target, "macroexpand-1", "(when t 42)", "--json")["result"].(map[string]any)
-	full := h.jsonCall(0, "introspect", target, "macroexpand", "(when t (when t 42))", "--json")["result"].(map[string]any)
+	m1 := h.jsonCall(0, "introspect", target, "macroexpand-1", "(stage-one 40)", "-p", "sample-app", "--json")["result"].(map[string]any)
+	full := h.jsonCall(0, "introspect", target, "macroexpand", "(stage-one 40)", "-p", "sample-app", "--json")["result"].(map[string]any)
 	if m1["expanded_p"] != true || full["expanded_p"] != true {
 		t.Fatalf("macroexpand: %v %v", m1, full)
 	}
-	if m1["expanded"] == full["expanded"] || !strings.Contains(m1["expanded"].(string), "IF") {
-		t.Fatalf("macroexpand results: %v %v", m1, full)
+	if m1["expanded"] != "(STAGE-TWO 40)" || full["expanded"] != "(+ 40 2)" {
+		t.Fatalf("macroexpand-1 vs macroexpand mismatch: m1=%v full=%v", m1, full)
 	}
 
 	for _, kind := range []string{"packages", "systems", "threads", "memory"} {
@@ -689,7 +770,7 @@ func TestLiveIntrospectionSuite(t *testing.T) {
 
 func TestActionsLogsAndUpdateMeta(t *testing.T) {
 	h := newHarness(t)
-	inst := h.launch("--name", "demo", "--no-userinit", "--project", fixturePath(""), "--system", "sample-app")
+	inst := h.launch("--name", "demo", "--tag", "initial", "--project", fixturePath(""), "--system", "sample-app")
 	target, _ := inst["id"].(string)
 
 	if r := h.jsonCall(0, "eval", target, "(sample-app:register-actions)", "--json"); r["ok"] != true {
@@ -710,21 +791,34 @@ func TestActionsLogsAndUpdateMeta(t *testing.T) {
 	}
 
 	r = h.jsonCall(0, "eval", target,
-		`(progn (princ "captured stdout") (agentlisp:log-message :info "hello ~A" "logs"))`, "--json")
+		`(progn
+		   (princ "captured stdout")
+		   (agentlisp:log-message :info "hello ~A" "logs")
+		   (sb-thread:join-thread
+		     (sb-thread:make-thread
+		       (lambda ()
+		         (write-line "global tee stdout")
+		         (write-line "global tee stderr" *error-output*)
+		         (finish-output) (finish-output *error-output*)))))`, "--json")
 	if res := r["result"].(map[string]any); res["stdout"] != "captured stdout" {
 		t.Fatalf("stdout capture: %v", res)
 	}
 	logs := h.jsonCall(0, "logs", target, "--tail", "20", "--json")["result"].(map[string]any)
 	entries, _ := logs["entries"].([]any)
-	found := false
+	var foundApp, foundTeeOut, foundTeeErr bool
 	for _, en := range entries {
 		m, _ := en.(map[string]any)
-		if m["message"] == "hello logs" && m["stream"] == "app" && m["level"] == "info" {
-			found = true
+		switch {
+		case m["message"] == "hello logs" && m["stream"] == "app" && m["level"] == "info":
+			foundApp = true
+		case m["message"] == "global tee stdout" && m["stream"] == "stdout" && m["level"] == "info":
+			foundTeeOut = true
+		case m["message"] == "global tee stderr" && m["stream"] == "stderr" && m["level"] == "error":
+			foundTeeErr = true
 		}
 	}
-	if !found {
-		t.Fatalf("log entry missing: %v", logs)
+	if !foundApp || !foundTeeOut || !foundTeeErr {
+		t.Fatalf("log entries missing (app=%t teeOut=%t teeErr=%t): %v", foundApp, foundTeeOut, foundTeeErr, logs)
 	}
 	latest := int(logs["latest_seq"].(float64))
 	if r := h.jsonCall(0, "eval", target, `(agentlisp:log-message :warn "second entry")`, "--json"); r["ok"] != true {
@@ -736,11 +830,18 @@ func TestActionsLogsAndUpdateMeta(t *testing.T) {
 		t.Fatalf("since-seq pagination: %v", logs)
 	}
 
-	if r := h.jsonCall(0, "update-meta", target, "--description", "Updated desc", "--json"); r["ok"] != true {
+	if r := h.jsonCall(0, "update-meta", target, "--description", "Updated desc", "--tags", "[]", "--json"); r["ok"] != true {
 		t.Fatalf("update-meta: %v", r)
 	}
-	if r := h.jsonCall(0, "info", target, "--json"); r["result"].(map[string]any)["description"] != "Updated desc" {
-		t.Fatalf("info description: %v", r)
+	if r := h.jsonCall(0, "eval", target, `(agentlisp:update-meta :hints "Lisp updated hint")`, "--json"); r["ok"] != true {
+		t.Fatalf("lisp update-meta: %v", r)
+	}
+	infoRes := h.jsonCall(0, "info", target, "--json")["result"].(map[string]any)
+	if infoRes["description"] != "Updated desc" || infoRes["hints"] != "Lisp updated hint" {
+		t.Fatalf("info after update-meta: %v", infoRes)
+	}
+	if tags, _ := infoRes["tags"].([]any); len(tags) != 0 {
+		t.Fatalf("tags were not cleared: %v", infoRes["tags"])
 	}
 	listRaw := h.run("", "list", "--json")
 	var entries2 []map[string]any

@@ -88,16 +88,19 @@
   t)
 
 (defun read-wire-frame (stream)
-  "Return a UTF-8 string and :LINE/:OVERSIZE, or NIL and :EOF. An empty
-string deliberately takes the router's INVALID_JSON path on bad UTF-8."
+  "Return (VALUES line status) where STATUS is :LINE, :OVERSIZE, :BAD-UTF8, or :EOF."
   (let ((buf (make-array 512 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
     (loop for byte = (read-byte stream nil nil) do
       (cond ((null byte) (return (values nil :eof))) ; do not execute an unterminated partial request
             ((= byte 10)
-             (return (values (handler-case (sb-ext:octets-to-string buf :external-format :utf-8)
-                               (sb-int:character-decoding-error () "")) :line)))
+             (return (handler-case (values (sb-ext:octets-to-string buf :external-format :utf-8) :line)
+                       (sb-int:character-decoding-error () (values "" :bad-utf8)))))
             ((= (length buf) +json-max-bytes+) (return (values "" :oversize)))
             (t (vector-push-extend byte buf))))))
+
+(defun frame-error-response (message)
+  (values (nth-value 0 (encode-response "" 0 nil (wire-error "INVALID_JSON" message "AGENTLISP-JSON-ERROR")))
+          nil))
 
 (defun serve-requests (s c)
   (let ((io (sb-bsd-sockets:socket-make-stream (connection-socket c) :input t :output t
@@ -109,7 +112,11 @@ string deliberately takes the router's INVALID_JSON path on bad UTF-8."
           (when (server-stop-requested-p s) (return))
           (setf (connection-executing-p c) t))
         (multiple-value-bind (response mode)
-            (unwind-protect (handle-json-line s line)
+            (unwind-protect
+                 (case status
+                   (:oversize (frame-error-response "Request frame exceeds the 4 MiB limit"))
+                   (:bad-utf8 (frame-error-response "Request frame is not valid UTF-8"))
+                   (otherwise (handle-json-line s line)))
               (sb-thread:with-mutex ((server-lock s)) (setf (connection-executing-p c) nil)))
           (write-sequence (sb-ext:string-to-octets response :external-format :utf-8) io)
           (write-byte 10 io)

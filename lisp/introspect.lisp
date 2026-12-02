@@ -5,6 +5,10 @@
   (or (find-package name) (find-package (string-upcase name))
       (rpc-fail "UNKNOWN_PACKAGE" "Unknown package: ~A" name)))
 
+(defun symbol-package-name (symbol)
+  (let ((home (symbol-package symbol)))
+    (if home (package-name home) "")))
+
 (defun symbol-exported-p (symbol)
   (let ((home (symbol-package symbol)))
     (and home (eq :external (nth-value 1 (find-symbol (symbol-name symbol) home))))))
@@ -118,7 +122,7 @@ With SBCL-FILE-POSITION, resolve the raw compiler offset to the actual form."
   (let ((*print-circle* t) (*print-length* 20) (*print-level* 8) (*print-readably* nil)
         (doc (or (documentation symbol 'function) (documentation symbol 'variable) (documentation symbol 'type))))
     (json-object
-     "symbol" (qualified-symbol-name symbol) "package" (package-name (symbol-package symbol))
+     "symbol" (qualified-symbol-name symbol) "package" (symbol-package-name symbol)
      "exported" (json-bool (symbol-exported-p symbol)) "kind" (symbol-kinds symbol)
      "arglist" (if (fboundp symbol)
                    (multiple-value-bind (args unknown) (sb-introspect:function-lambda-list symbol)
@@ -126,9 +130,13 @@ With SBCL-FILE-POSITION, resolve the raw compiler offset to the actual form."
      "doc" (if doc (guard-output-string (lambda (s) (write-string doc s))) "")
      "boundp" (json-bool (boundp symbol)) "fboundp" (json-bool (fboundp symbol))
      "value_preview" (if (boundp symbol)
-                         (guard-output-string (lambda (s) (write (symbol-value symbol) :stream s)) :limit 4096)
+                         (try-guard-report
+                          (lambda () (guard-output-string (lambda (s) (write (symbol-value symbol) :stream s)) :limit 4096))
+                          "#<unprintable>")
                          :null)
-     "describe_text" (guard-output-string (lambda (s) (describe symbol s)))
+     "describe_text" (try-guard-report
+                      (lambda () (guard-output-string (lambda (s) (describe symbol s))))
+                      "Describe output unavailable")
      "sources" (introspection-sources symbol limit))))
 
 (defun xref-result (symbol lookup limit)
@@ -144,10 +152,10 @@ With SBCL-FILE-POSITION, resolve the raw compiler offset to the actual form."
   (unless (stringp pattern) (rpc-fail "INVALID_PARAMS" "pattern must be a string"))
   (let ((package (when package (introspection-package package))))
     (flet ((precedes (a b)
-             (let ((ap (package-name (symbol-package a))) (bp (package-name (symbol-package b))))
+             (let ((ap (symbol-package-name a)) (bp (symbol-package-name b)))
                (if (string= ap bp) (string< (symbol-name a) (symbol-name b)) (string< ap bp))))
            (match (symbol)
-             (json-object "symbol" (qualified-symbol-name symbol) "package" (package-name (symbol-package symbol))
+             (json-object "symbol" (qualified-symbol-name symbol) "package" (symbol-package-name symbol)
                           "exported" (json-bool (symbol-exported-p symbol))
                           "fboundp" (json-bool (fboundp symbol)) "boundp" (json-bool (boundp symbol)))))
       (json-object "pattern" pattern "matches"

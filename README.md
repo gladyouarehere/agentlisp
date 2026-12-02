@@ -10,7 +10,7 @@ ID             NAME    PID     UPTIME   PROJECT              DESCRIPTION
 demo-275567    demo    275567  4s       /home/me/demo        Demo service
 
 $ agentlisp eval demo '(+ 20 22)' --json
-{"v":1,"id":"","ok":true,"duration_ms":1,"result":{"values":["42"],...}}
+{"v":1,"id":"req-1","ok":true,"duration_ms":1,"result":{"values":["42"],...}}
 ```
 
 ## Why

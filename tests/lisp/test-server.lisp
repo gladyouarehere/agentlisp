@@ -189,7 +189,10 @@
              (dolist (byte '(255 34 125 10)) (write-byte byte s)) (finish-output s)))
           (let ((r (wire-read-reply s)))
             (assert-equal :false (gethash "ok" r))
-            (assert-equal "INVALID_JSON" (gethash "code" (gethash "error" r))))))
+            (assert-equal "INVALID_JSON" (gethash "code" (gethash "error" r)))
+            (let ((msg (gethash "message" (gethash "error" r))))
+              (assert-true (search (ecase bad (:oversize "4 MiB") (:utf8 "UTF-8")) msg))))
+          (assert-true (al:running-p))))
       ;; Drop a partial frame; even complete JSON without its terminating LF
       ;; is not a request. With one connection slot, the final ping also tests
       ;; that both abandoned workers released capacity.

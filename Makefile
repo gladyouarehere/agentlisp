@@ -1,5 +1,6 @@
 GO ?= go
 SBCL ?= sbcl
+VERSION ?= 0.1.0
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 ASDF_LINK := $(HOME)/.local/share/common-lisp/source/agentlisp
@@ -8,7 +9,7 @@ QL_LINK := $(HOME)/quicklisp/local-projects/agentlisp
 .PHONY: all build test test-go test-lisp test-e2e test-install install install-lisp install-skills install-all uninstall clean
 all: build
 build:
-	CGO_ENABLED=0 $(GO) build -trimpath -o agentlisp ./cmd/agentlisp
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '-X agentlisp/internal/cli.version=$(VERSION)' -o agentlisp ./cmd/agentlisp
 
 test-lisp:
 	$(SBCL) --noinform --no-userinit --no-sysinit --non-interactive \
@@ -44,8 +45,8 @@ install-skills:
 install-all: install install-lisp install-skills
 
 uninstall:
-	@for link in "$(ASDF_LINK)" "$(QL_LINK)"; do \
-	  if test -L "$$link" && test "$$(readlink -f "$$link")" = "$(CURDIR)"; then unlink "$$link"; fi; \
+	@cur="$$(readlink -f "$(CURDIR)")"; for link in "$(ASDF_LINK)" "$(QL_LINK)"; do \
+	  if test -L "$$link" && test "$$(readlink -f "$$link")" = "$$cur"; then unlink "$$link"; fi; \
 	done
 	@if test -f "$(BINDIR)/agentlisp"; then unlink "$(BINDIR)/agentlisp"; fi
 	./install-skills.sh --uninstall
