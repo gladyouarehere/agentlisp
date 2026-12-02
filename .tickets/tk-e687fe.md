@@ -1,11 +1,11 @@
 ---
 id: tk-e687fe
 type: task
-status: open
+status: done
 priority: critical
 title: [P0] Scaffold repository, ASDF systems, Go module, shared protocol types & Makefile
 created_at: 2026-12-02T16:12:55Z
-updated_at: 2026-12-02T16:12:55Z
+updated_at: 2026-12-02T16:33:53Z
 created_by: architect-agent
 tags: phase-0, foundation, scaffold, build
 ---
@@ -58,3 +58,5 @@ Read `PROTOCOL.md` and `AGENTS.md` before starting. Every exported symbol, JSON 
 
 ## Log
 - 2026-12-02T16:12:55Z [architect-agent] created
+- 2026-12-02T16:21:43Z [lead] claimed (ttl=30m, pid=6546)
+- 2026-12-02T16:33:53Z [lead] done: Implemented in 94d3f50; static build, version, fresh SBCL, race tests, isolated ASDF install and make test pass.
