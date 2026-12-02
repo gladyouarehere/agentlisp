@@ -1,0 +1,82 @@
+(in-package #:agentlisp-test)
+
+(defun checked-wire-line (server line &key (id "") error shutdown)
+  (multiple-value-bind (text mode) (al::handle-json-line server line)
+    (assert-equal shutdown mode)
+    (assert-true (not (find #\Newline text)))
+    (let ((reply (al::json-decode text)))
+      (assert-equal 1 (gethash "v" reply))
+      (assert-equal id (gethash "id" reply))
+      (assert-true (typep (gethash "duration_ms" reply) '(integer 0 *)))
+      (assert-equal (if error :false :true) (gethash "ok" reply))
+      (if error
+          (progn (assert-equal error (gethash "code" (gethash "error" reply)))
+                 (assert-true (stringp (gethash "message" (gethash "error" reply)))))
+          (assert-true (hash-table-p (gethash "result" reply))))
+      (gethash "result" reply))))
+
+(deftest rpc-invalid-frames-and-envelopes
+  ;; Validation happens before routing (no server required for these cases).
+  (dolist (input '("" "{" "null extra" "{\"op\":01}"))
+    (checked-wire-line nil input :error "INVALID_JSON"))
+  (checked-wire-line nil (make-string 65 :initial-element #\[) :error "INVALID_JSON")
+  (checked-wire-line nil "[]" :error "INVALID_PARAMS")
+  (checked-wire-line nil "{\"v\":1.0,\"id\":\"straße🚀\"}" :id "straße🚀" :error "UNSUPPORTED_VERSION")
+  (checked-wire-line nil "{\"op\":\"ping\"}" :error "UNSUPPORTED_VERSION")
+  (checked-wire-line nil "{\"v\":1,\"id\":false,\"op\":\"ping\"}" :error "INVALID_PARAMS")
+  (checked-wire-line nil "{\"v\":1,\"op\":null}" :error "INVALID_PARAMS")
+  (checked-wire-line nil "{\"v\":1,\"id\":\"q\",\"op\":\"ping\",\"params\":[]}" :id "q" :error "INVALID_PARAMS"))
+
+(deftest rpc-response-budget-after-json-escaping
+  ;; Bare UTF-8 would fit; escaping U+0000 expands each character to six bytes.
+  (multiple-value-bind (line delivered)
+      (al::encode-response "large" 42 (al::json-object "data" (make-string 700000 :initial-element (code-char 0))) nil)
+    (assert-true (not delivered))
+    (assert-true (< (length line) 1024))
+    (let ((r (al::json-decode line)))
+      (assert-equal "large" (gethash "id" r))
+      (assert-equal "INVALID_JSON" (gethash "code" (gethash "error" r))))))
+
+(deftest rpc-routing-types-arity-and-dispatch
+  (let* ((dir (sb-posix:mkdtemp "/tmp/al-rpc-XXXXXX")) (dispatches 0) (runs 0))
+    (unwind-protect
+         (let ((s (al:start :name "wire" :socket-dir dir
+                            :dispatch (lambda (work) (incf dispatches) (funcall work))
+                            :test-fn (lambda () (values :tested 42))
+                            :reload-fn (lambda () (write-string "reload")))))
+           (unwind-protect
+                (flet ((call (op &optional (params (al::json-object)) error shutdown)
+                         (checked-wire-line s (al::json-encode (al::json-object "v" 1 "op" op "params" params))
+                                            :error error :shutdown shutdown)))
+                  (assert-equal :true (gethash "pong" (call "ping")))
+                  (assert-equal "wire" (gethash "name" (call "info")))
+                  (call "logs")
+                  (call "introspect" (al::json-object "kind" "memory"))
+                  (assert-equal 0 dispatches)
+                  (call "???" (al::json-object) "UNKNOWN_OP")
+                  (call "eval" (al::json-object "code" "17" "timeout_ms" :false) "INVALID_PARAMS")
+                  (call "load_file" (al::json-object "path" "/a" "force" "false") "INVALID_PARAMS")
+                  (call "logs" (al::json-object "tail" 5001) "INVALID_PARAMS")
+                  (call "action" (al::json-object "name" "missing") "UNKNOWN_ACTION")
+                  (call "update_meta" (al::json-object "tags" "oops") "INVALID_PARAMS")
+                  (call "update_meta" (al::json-object "tags" #(1)) "INVALID_PARAMS")
+                  (assert-equal 0 dispatches)
+                  (al:register-action "once" (lambda (args) (assert-true (hash-table-p args))
+                                                 (incf runs) (error 'program-error)))
+                  (call "action" (al::json-object "name" "once") "EVAL_ERROR")
+                  (assert-equal 1 runs)
+                  (al:register-action "zero" (lambda () 7))
+                  (assert-equal '("7") (coerce (gethash "values" (call "action" (al::json-object "name" "zero"))) 'list))
+                  (al:register-action "one" (lambda (&optional args) (gethash "n" args)))
+                  ;; GETHASH returns both the value and the presence flag.
+                  (assert-equal '("42" "T") (coerce (gethash "values" (call "action" (al::json-object "name" "one" "args" (al::json-object "n" 42)))) 'list))
+                  (assert-equal '(":TESTED" "42") (coerce (gethash "values" (call "test")) 'list))
+                  (assert-equal "reload" (gethash "stdout" (call "reload_system")))
+                  (assert-equal :true (gethash "expanded_p" (call "introspect" (al::json-object "kind" "macroexpand" "code" "(when t 42)"))))
+                  (assert-equal 6 dispatches)
+                  (call "shutdown" (al::json-object) nil :stop)
+                  (call "shutdown" (al::json-object "exit_process" :true) nil :exit)
+                  ;; Direct routing does not stop or exit before the writer flushes.
+                  (assert-true (al:running-p)))
+             (al:stop)))
+      (sb-posix:rmdir dir))))
