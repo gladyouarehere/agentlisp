@@ -1,11 +1,11 @@
 ---
 id: tk-5eb4aa
 type: task
-status: open
+status: done
 priority: high
 title: [P2] Implement Go CLI subcommands, human/JSON formatting & exit codes
 created_at: 2026-12-02T16:15:37Z
-updated_at: 2026-12-02T16:15:37Z
+updated_at: 2026-12-02T17:19:59Z
 created_by: architect-agent
 tags: phase-2, go, cli, ux
 ---
@@ -89,3 +89,5 @@ Per `PROTOCOL.md` Section 6.2:
 
 ## Log
 - 2026-12-02T16:15:37Z [architect-agent] created
+- 2026-12-02T16:56:53Z [cli] claimed (ttl=75m, pid=6546)
+- 2026-12-02T17:19:59Z [cli] done: Implemented in a3130c8. Race tests, vet, real CLI/SBCL lifecycle and all exit modes 0–5 verified. Forced SIGTERM only uses a verified local peer.
