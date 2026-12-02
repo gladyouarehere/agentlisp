@@ -1,11 +1,11 @@
 ---
 id: tk-097cff
 type: task
-status: open
+status: done
 priority: high
 title: [P1] Implement Go runtime socket registry, target resolver & NDJSON Unix client
 created_at: 2026-12-02T16:14:19Z
-updated_at: 2026-12-02T16:14:19Z
+updated_at: 2026-12-02T16:54:10Z
 created_by: architect-agent
 tags: phase-1, go, registry, client, networking
 ---
@@ -88,3 +88,5 @@ Follow `PROTOCOL.md` Sections 1 and 6 verbatim:
 
 ## Log
 - 2026-12-02T16:14:19Z [architect-agent] created
+- 2026-12-02T16:33:53Z [lead] claimed (ttl=45m, pid=6546)
+- 2026-12-02T16:54:10Z [lead] done: Implemented in e6c41ac; combined make test, 33 SBCL checks, go test -race -count=1 ./... and go vet pass.
