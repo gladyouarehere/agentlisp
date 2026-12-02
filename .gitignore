@@ -1,0 +1,12 @@
+/agentlisp
+/agentlisp-*
+!/agentlisp-*.asd
+*.fasl
+*.dx64fsl
+*.lx64fsl
+*.tmp
+.agentlisp-test-*
+*.out
+*.swp
+*.swo
+*~
