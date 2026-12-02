@@ -16,15 +16,19 @@ test-lisp:
 	  --eval '(push (truename "./") asdf:*central-registry*)' \
 	  --eval '(asdf:load-system :agentlisp-test)' --eval '(agentlisp-test:run-all)'
 
+# Standalone test-go covers all Go packages. In the full suite, run E2E once,
+# explicitly and uncached: Go's cache cannot track a separate SBCL image.
+GO_TEST_PACKAGES ?= ./...
 test-go:
-	$(GO) test -race ./...
+	$(GO) test -race -count=1 $(GO_TEST_PACKAGES)
 
-test-e2e: build
-	@if test -d tests/e2e; then $(GO) test -race -v ./tests/e2e/...; fi
+test-e2e:
+	$(GO) test -race -count=1 -v ./tests/e2e/...
 
 test-install:
-	@if test -f tests/test_install_skills.sh; then ./tests/test_install_skills.sh; fi
+	./tests/test_install_skills.sh
 
+test: GO_TEST_PACKAGES := ./cmd/... ./internal/...
 test: test-lisp test-go test-e2e test-install
 
 install: build
